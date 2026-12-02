@@ -21,7 +21,7 @@ endif()
 
 # CUDA 算子库
 add_library(kernforge SHARED
-    csrc/norm/rmsnorm.cu
+    csrc/norm/rmsnorm/rmsnorm.cu
 )
 
 # 暴露公共头文件目录
