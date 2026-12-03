@@ -1,6 +1,6 @@
 #pragma once
 
-#include <cuda_runtime.h>
+#include "kernforge/norm/rmsnorm.h"
 
 namespace kernforge {
 namespace detail {
@@ -10,18 +10,20 @@ enum class RMSNormImpl {
     WarpShuffle,
     Vectorized,
     RegisterCache,
-    WarpMultiRow
+    WarpMultiRow,
+    CachedBlock
 };
 
-cudaError_t launch_rmsnorm (
-        const float* input,
-        const float* weight,
-        float* output,
-        int rows,
-        int cols,
-        float eps,
-        cudaStream_t stream,
-        RMSNormImpl impl
-);
-}
-}
+template <typename T>
+cudaError_t launch_rmsnorm(
+    const T* input,
+    const T* weight,
+    T* output,
+    int rows,
+    int cols,
+    float eps,
+    cudaStream_t stream,
+    RMSNormImpl impl);
+
+} // namespace detail
+} // namespace kernforge

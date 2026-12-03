@@ -1,5 +1,7 @@
 #pragma once
 
+#include "kernforge/norm/rmsnorm.h"
+
 #include <cuda_runtime.h>
 #include <cstddef>
 
@@ -8,19 +10,18 @@ namespace detail {
 
 constexpr int kRMSNormCacheBlockSize = 256;
 constexpr int kRMSNormCacheWarpSize = 32;
-constexpr int kRMSNormCacheVecWidth = 4;
 constexpr int kRMSNormCacheNumWarps = 
     kRMSNormCacheBlockSize / kRMSNormCacheWarpSize;
 constexpr int kRMSNormCacheSlots = 4;
-constexpr int kRMSNormCacheMaxCols = 
-    kRMSNormCacheBlockSize *
-    kRMSNormCacheVecWidth *
-    kRMSNormCacheSlots;
+template <typename T>
+constexpr int kRMSNormCacheMaxCols =
+    kRMSNormCacheBlockSize * RMSNormPack<T>::width * kRMSNormCacheSlots;
 
+template <typename T>
 __global__ void rmsnorm_register_cache_kernel(
-        const float* input,
-        const float* weight,
-        float* output,
+        const T* input,
+        const T* weight,
+        T* output,
         int cols, float eps) {
 
     const int row = blockIdx.x;
@@ -32,37 +33,43 @@ __global__ void rmsnorm_register_cache_kernel(
 
     __shared__ float warp_sums[kRMSNormCacheNumWarps];
 
+    using Pack = RMSNormPack<T>;
     const size_t row_offset = static_cast<size_t>(row) * cols;
-    const float4* x4 = reinterpret_cast<const float4*>(input + row_offset);
-    const float4* w4 = reinterpret_cast<const float4*>(weight);
+    const Pack* x_packs = reinterpret_cast<const Pack*>(input + row_offset);
+    const Pack* w_packs = reinterpret_cast<const Pack*>(weight);
 
-    float4* y4 = reinterpret_cast<float4*>(output + row_offset);
+    Pack* y_packs = reinterpret_cast<Pack*>(output + row_offset);
 
-    const int vec_cols = cols / kRMSNormCacheVecWidth;
+    const int vec_cols = cols / Pack::width;
 
-    float4 cache[kRMSNormCacheSlots];
+    Pack cache[kRMSNormCacheSlots];
 
-    float acc0 = 0.0f;
-    float acc1 = 0.0f;
-    float acc2 = 0.0f;
-    float acc3 = 0.0f;
-
+    float accumulators[Pack::width] = {};
     #pragma unroll
     for (int k = 0; k < kRMSNormCacheSlots; k++) {
         const int idx = tid + k * blockDim.x;
 
         if (idx < vec_cols) {
-            const float4 v = x4[idx];
+            const Pack v = x_packs[idx];
             cache[k] = v;
 
-            acc0 += v.x * v.x;
-            acc1 += v.y * v.y;
-            acc2 += v.z * v.z;
-            acc3 += v.w * v.w;
+            #pragma unroll
+            for (int j = 0; j < Pack::width; ++j) {
+                const float value = rmsnorm_to_float(v.values[j]);
+                accumulators[j] += value * value;
+            }
         }
     }
 
-    float sum = (acc0 + acc1) + (acc2 + acc3);
+    // Pairwise reduction preserves the original float4 grouping.
+    #pragma unroll
+    for (int stride = 1; stride < Pack::width; stride *= 2) {
+        #pragma unroll
+        for (int j = 0; j < Pack::width; j += 2 * stride) {
+            accumulators[j] += accumulators[j + stride];
+        }
+    }
+    float sum = accumulators[0];
 
     #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {
@@ -93,28 +100,22 @@ __global__ void rmsnorm_register_cache_kernel(
             }
         }
         if (lane_id == 0) {
-            warp_sums[0] = block_sum;
+            warp_sums[0] = rsqrtf(block_sum / cols + eps);
         }
     }
     __syncthreads();
 
-    const float inv_rms = rsqrtf(warp_sums[0] / cols + eps);
+    const float inv_rms = warp_sums[0];
 
     #pragma unroll
     for (int k = 0; k < kRMSNormCacheSlots; k++) {
         const int idx = tid + k * blockDim.x;
 
         if (idx < vec_cols) {
-            const float4 v = cache[k];
-            const float4 w = w4[idx];
+            const Pack v = cache[k];
+            const Pack w = w_packs[idx];
 
-            float4 result;
-            result.x = v.x * inv_rms * w.x;
-            result.y = v.y * inv_rms * w.y;
-            result.z = v.z * inv_rms * w.z;
-            result.w = v.w * inv_rms * w.w;
-
-            y4[idx] = result;
+            y_packs[idx] = scale_rmsnorm_pack(v, w, inv_rms);
         }
     }
 }

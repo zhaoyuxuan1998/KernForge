@@ -1,5 +1,7 @@
 #pragma once
 
+#include "kernforge/norm/rmsnorm.h"
+
 #include <cuda_runtime.h>
 #include <cstddef>
 
@@ -12,10 +14,11 @@ constexpr int kRMSNormWarpNumWarps =
     kRMSNormWarpBlockSize / kRMSNormWarpSize;
 constexpr unsigned int kRMSNormFullMask = 0xffffffffu;
 
-__global__ void rmsnorm_warp_kernel(
-        const float* input,
-        const float* weight,
-        float* output,
+template <typename T>
+__global__ void rmsnorm_warp_shuffle_kernel(
+        const T* input,
+        const T* weight,
+        T* output,
         int cols,
         float eps) {
     const int row = blockIdx.x;
@@ -26,12 +29,12 @@ __global__ void rmsnorm_warp_kernel(
 
     __shared__ float warp_sums[kRMSNormWarpNumWarps];
 
-    const float* x = input + static_cast<size_t>(row) * cols;
-    float* y = output + static_cast<size_t>(row) * cols;
+    const T* x = input + static_cast<size_t>(row) * cols;
+    T* y = output + static_cast<size_t>(row) * cols;
 
     float sum = 0.0f;
     for (int i = tid; i < cols; i += blockDim.x) {
-        const float v = x[i];
+        const float v = rmsnorm_to_float(x[i]);
         sum += v * v;
     }
 
@@ -62,15 +65,16 @@ __global__ void rmsnorm_warp_kernel(
             }
         }
         if (lane_id == 0) {
-            warp_sums[0] = block_sum;
+            warp_sums[0] = rsqrtf(block_sum / cols + eps);
         }
     }
     __syncthreads();
 
-    const float inv_rms = rsqrtf(warp_sums[0] / cols + eps);
+    const float inv_rms = warp_sums[0];
 
     for (int i = tid; i < cols; i += blockDim.x) {
-        y[i] = x[i] * inv_rms * weight[i];
+        y[i] = rmsnorm_from_float<T>(
+            rmsnorm_to_float(x[i]) * inv_rms * rmsnorm_to_float(weight[i]));
     }
 }
 

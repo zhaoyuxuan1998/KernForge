@@ -1,12 +1,10 @@
-#include "kernforge/norm/rmsnorm.h"
-
 #include "rmsnorm_internal.h"
 #include "kernels/rmsnorm_naive.cuh"
-#include "kernels/rmsnorm_warp.cuh"
+#include "kernels/rmsnorm_warp_shuffle.cuh"
 #include "kernels/rmsnorm_vectorized.cuh"
 #include "kernels/rmsnorm_register_cache.cuh"
 #include "kernels/rmsnorm_warp_multirow.cuh"
-#include "kernels/rmsnorm_half.cuh"
+#include "kernels/rmsnorm_cached_block.cuh"
 
 #include <cuda_runtime.h>
 #include <cstdint>
@@ -15,35 +13,49 @@
 namespace kernforge {
 namespace detail {
 
+namespace {
 
-cudaError_t launch_rmsnorm (
-        const float* input,
-        const float* weight,
-        float* output,
+bool valid_rmsnorm_arguments(const void* input, const void* weight,
+                             const void* output, int rows, int cols, float eps) {
+    return input != nullptr &&
+           weight != nullptr &&
+           output != nullptr &&
+           rows > 0 &&
+           cols > 0 &&
+           std::isfinite(eps) &&
+           eps > 0.0f;
+}
+
+template <typename T>
+bool valid_vectorized_arguments(const T* input, const T* weight, const T* output, int cols) {
+    const auto is_aligned = [](const T* ptr) {
+        return reinterpret_cast<std::uintptr_t>(ptr) % alignof(RMSNormPack<T>) == 0;
+    };
+    return cols % RMSNormPack<T>::width == 0 &&
+           is_aligned(input) && is_aligned(weight) && is_aligned(output);
+}
+
+} // namespace
+
+template <typename T>
+cudaError_t launch_rmsnorm(
+        const T* input,
+        const T* weight,
+        T* output,
         int rows,
         int cols,
         float eps,
         cudaStream_t stream,
         RMSNormImpl impl) {
-    
-    if (input == nullptr ||
-        weight == nullptr ||
-        output == nullptr ||
-        rows <= 0 ||
-        cols <= 0 ||
-        !std::isfinite(eps) ||
-        eps <= 0.0f) {
-        
+    if (!valid_rmsnorm_arguments(input, weight, output, rows, cols, eps)) {
         return cudaErrorInvalidValue;
     }
 
     switch (impl) {
         case RMSNormImpl::Naive: {
-            constexpr int threads = 256;
-
             dim3 grid(rows);
-            dim3 block(threads);
-            rmsnorm_naive_kernel<<<grid, block, 0, stream>>>(
+            dim3 block(kRMSNormNaiveBlockSize);
+            rmsnorm_naive_kernel<T><<<grid, block, 0, stream>>>(
                 input, weight, output, cols, eps);
             break;
         }
@@ -51,19 +63,12 @@ cudaError_t launch_rmsnorm (
             constexpr int threads = kRMSNormWarpBlockSize;
             dim3 grid(rows);
             dim3 block(threads);
-            rmsnorm_warp_kernel<<<grid, block, 0, stream>>>(
+            rmsnorm_warp_shuffle_kernel<T><<<grid, block, 0, stream>>>(
                 input, weight, output, cols, eps);
             break;
         }
         case RMSNormImpl::Vectorized: {
-            const auto aligned16 = [](const void* ptr) {
-                return reinterpret_cast<std::uintptr_t>(ptr) % 16 == 0;
-            };
-
-            if (cols % kRMSNormVecWidth != 0 ||
-                    !aligned16(input) ||
-                    !aligned16(weight) ||
-                    !aligned16(output)) {
+            if (!valid_vectorized_arguments(input, weight, output, cols)) {
                 return cudaErrorInvalidValue;
             }
 
@@ -71,49 +76,46 @@ cudaError_t launch_rmsnorm (
             dim3 grid(rows);
             dim3 block(threads);
 
-            rmsnorm_vectorized_kernel<<<grid, block, 0, stream>>>(
+            rmsnorm_vectorized_kernel<T><<<grid, block, 0, stream>>>(
                 input, weight, output, cols, eps);
-            
             break;
-
         }
         case RMSNormImpl::RegisterCache: {
-            const auto aligned16 = [](const void* ptr) {
-                return reinterpret_cast<std::uintptr_t>(ptr) % 16 == 0;};
-            
-            if (cols % kRMSNormCacheVecWidth != 0 ||
-                    !aligned16(input) ||
-                    !aligned16(weight) ||
-                    !aligned16(output)) {
+            if (!valid_vectorized_arguments(input, weight, output, cols)) {
                 return cudaErrorInvalidValue;
             }
 
-            if (cols > kRMSNormCacheMaxCols) {
-                rmsnorm_vectorized_kernel
+            if (cols > kRMSNormCacheMaxCols<T>) {
+                rmsnorm_vectorized_kernel<T>
                     <<<rows, kRMSNormVecBlockSize, 0, stream>>>(
                         input, weight, output, cols, eps);
             } else {
-                rmsnorm_register_cache_kernel
+                rmsnorm_register_cache_kernel<T>
                     <<<rows, kRMSNormCacheBlockSize, 0, stream>>>(
                         input, weight, output, cols, eps);
             }
             break;
         }
         case RMSNormImpl::WarpMultiRow: {
-            const auto aligned16 = [](const void* ptr) {
-                return reinterpret_cast<std::uintptr_t>(ptr) % 16 == 0;};
-            if (cols % kRMSNormMultiVecWidth != 0 ||
-                    !aligned16(input) ||
-                    !aligned16(weight) ||
-                    !aligned16(output)) {
+            if (!valid_vectorized_arguments(input, weight, output, cols)) {
                 return cudaErrorInvalidValue;
             }
 
             constexpr int threads = kRMSNormMultiBlockSize;
             const int blocks = (rows - 1) / kRMSNormMultiRowsPerBlock + 1;
-            rmsnorm_warp_multirow_kernel
+            rmsnorm_warp_multirow_kernel<T>
                 <<<blocks, threads, 0, stream>>>(
                     input, weight, output, rows, cols, eps);
+            break;
+        }
+        case RMSNormImpl::CachedBlock: {
+            if (!valid_vectorized_arguments(input, weight, output, cols)) {
+                return cudaErrorInvalidValue;
+            }
+
+            rmsnorm_cached_block_kernel<T>
+                <<<rows, kRMSNormCachedBlockSize, 0, stream>>>(
+                    input, weight, output, cols, eps);
             break;
         }
         default:
@@ -122,8 +124,17 @@ cudaError_t launch_rmsnorm (
     return cudaPeekAtLastError();
 }
 
+template cudaError_t launch_rmsnorm<float>(
+    const float*, const float*, float*, int, int, float, cudaStream_t, RMSNormImpl);
+template cudaError_t launch_rmsnorm<__half>(
+    const __half*, const __half*, __half*, int, int, float, cudaStream_t, RMSNormImpl);
+template cudaError_t launch_rmsnorm<__nv_bfloat16>(
+    const __nv_bfloat16*, const __nv_bfloat16*, __nv_bfloat16*, int, int, float, cudaStream_t, RMSNormImpl);
+
+} // namespace detail
+
 template <typename T>
-cudaError_t launch_rmsnorm_half(
+cudaError_t rmsnorm(
         const T* input,
         const T* weight,
         T* output,
@@ -131,84 +142,15 @@ cudaError_t launch_rmsnorm_half(
         int cols,
         float eps,
         cudaStream_t stream) {
-
-    if (input == nullptr ||
-        weight == nullptr ||
-        output == nullptr ||
-        rows <= 0 ||
-        cols <= 0 ||
-        !std::isfinite(eps) ||
-        eps <= 0.0f) {
-
-        return cudaErrorInvalidValue;
-    }
-
-    const auto aligned4 = [](const void* ptr) {
-        return reinterpret_cast<std::uintptr_t>(ptr) % 4 == 0;
-    };
-
-    if (cols % kRMSNormHalfVecWidth != 0 ||
-        !aligned4(input) ||
-        !aligned4(weight) ||
-        !aligned4(output)) {
-
-        return cudaErrorInvalidValue;
-    }
-
-    constexpr int threads = kRMSNormHalfBlockSize;
-
-    dim3 grid(rows);
-    dim3 block(threads);
-
-    rmsnorm_half_kernel<T><<<grid, block, 0, stream>>>(
-        input, weight, output, cols, eps);
-
-    return cudaPeekAtLastError();
-}
-
-} // namespace detail
-
-cudaError_t rmsnorm(
-        const float* input,
-        const float* weight,
-        float* output,
-        int rows,
-        int cols,
-        float eps,
-        cudaStream_t stream) {
-
     return detail::launch_rmsnorm(
-        input, weight, output,
-        rows, cols, eps, stream,
-        detail::RMSNormImpl::WarpMultiRow);
+        input, weight, output, rows, cols, eps, stream, detail::RMSNormImpl::WarpMultiRow);
 }
 
-cudaError_t rmsnorm(
-        const __half* input,
-        const __half* weight,
-        __half* output,
-        int rows,
-        int cols,
-        float eps,
-        cudaStream_t stream) {
+template cudaError_t rmsnorm<float>(
+    const float*, const float*, float*, int, int, float, cudaStream_t);
+template cudaError_t rmsnorm<__half>(
+    const __half*, const __half*, __half*, int, int, float, cudaStream_t);
+template cudaError_t rmsnorm<__nv_bfloat16>(
+    const __nv_bfloat16*, const __nv_bfloat16*, __nv_bfloat16*, int, int, float, cudaStream_t);
 
-    return detail::launch_rmsnorm_half(
-        input, weight, output,
-        rows, cols, eps, stream);
-}
-
-cudaError_t rmsnorm(
-        const __nv_bfloat16* input,
-        const __nv_bfloat16* weight,
-        __nv_bfloat16* output,
-        int rows,
-        int cols,
-        float eps,
-        cudaStream_t stream) {
-
-    return detail::launch_rmsnorm_half(
-        input, weight, output,
-        rows, cols, eps, stream);
-
-}
 } // namespace kernforge
