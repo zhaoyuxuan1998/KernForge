@@ -61,7 +61,9 @@ __global__ void rmsnorm_warp_kernel(
                 block_sum += other;
             }
         }
-        warp_sums[0] = block_sum;
+        if (lane_id == 0) {
+            warp_sums[0] = block_sum;
+        }
     }
     __syncthreads();
 

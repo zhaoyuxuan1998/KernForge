@@ -41,4 +41,8 @@ if(BUILD_TESTING)
     add_executable(test_rmsnorm tests/test_rmsnorm.cu)
     target_link_libraries(test_rmsnorm PRIVATE kernforge)
     add_test(NAME rmsnorm_fp32 COMMAND test_rmsnorm)
+
+    add_executable(test_rmsnorm_half tests/test_rmsnorm_half.cu)
+    target_link_libraries(test_rmsnorm_half PRIVATE kernforge)
+    add_test(NAME rmsnorm_half COMMAND test_rmsnorm_half)
 endif()

@@ -9,7 +9,8 @@ enum class RMSNormImpl {
     Naive,
     WarpShuffle,
     Vectorized,
-    RegisterCache
+    RegisterCache,
+    WarpMultiRow
 };
 
 cudaError_t launch_rmsnorm (
