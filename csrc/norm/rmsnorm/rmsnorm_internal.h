@@ -10,8 +10,7 @@ enum class RMSNormImpl {
     WarpShuffle,
     Vectorized,
     RegisterCache,
-    WarpMultiRow,
-    CachedBlock
+    WarpMultiRow
 };
 
 template <typename T>

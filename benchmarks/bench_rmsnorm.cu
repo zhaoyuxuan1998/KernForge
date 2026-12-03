@@ -42,7 +42,6 @@ constexpr Implementation<T> kImplementations[] = {
     {"Vectorized", launch_variant<T, RMSNormImpl::Vectorized>},
     {"RegisterCache", launch_variant<T, RMSNormImpl::RegisterCache>},
     {"WarpMultiRow", launch_variant<T, RMSNormImpl::WarpMultiRow>},
-    {"CachedBlock", launch_variant<T, RMSNormImpl::CachedBlock>},
 };
 
 using Timings = std::array<double, std::size(kImplementations<float>)>;

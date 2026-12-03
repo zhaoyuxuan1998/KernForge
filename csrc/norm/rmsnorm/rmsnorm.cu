@@ -4,7 +4,6 @@
 #include "kernels/rmsnorm_vectorized.cuh"
 #include "kernels/rmsnorm_register_cache.cuh"
 #include "kernels/rmsnorm_warp_multirow.cuh"
-#include "kernels/rmsnorm_cached_block.cuh"
 
 #include <cuda_runtime.h>
 #include <cstdint>
@@ -106,16 +105,6 @@ cudaError_t launch_rmsnorm(
             rmsnorm_warp_multirow_kernel<T>
                 <<<blocks, threads, 0, stream>>>(
                     input, weight, output, rows, cols, eps);
-            break;
-        }
-        case RMSNormImpl::CachedBlock: {
-            if (!valid_vectorized_arguments(input, weight, output, cols)) {
-                return cudaErrorInvalidValue;
-            }
-
-            rmsnorm_cached_block_kernel<T>
-                <<<rows, kRMSNormCachedBlockSize, 0, stream>>>(
-                    input, weight, output, cols, eps);
             break;
         }
         default:

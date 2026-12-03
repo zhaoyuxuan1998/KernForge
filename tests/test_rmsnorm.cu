@@ -326,7 +326,6 @@ bool run_type(const char* dtype) {
         {RMSNormImpl::Vectorized, "Vectorized"},
         {RMSNormImpl::RegisterCache, "RegisterCache"},
         {RMSNormImpl::WarpMultiRow, "WarpMultiRow"},
-        {RMSNormImpl::CachedBlock, "CachedBlock"},
     };
 
     bool passed = run_invalid_arguments_test<T>();
